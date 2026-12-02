@@ -253,59 +253,45 @@ def main():
     )
 
     # Figure 2: signed energy deviation
+    fig2, axes = plt.subplots(3, 1, figsize=(8.6, 7.6), sharex=True)
 
-    fig2, axes = plt.subplots(
-        3, 1,
-        figsize=(10, 9),
-        sharex=True
-    )
-
-    for ax, (name, (_, color)) in zip(
-        axes, methods.items()
+    for ax, name, color in zip(
+        axes,
+        ("Euler", "Velocity Verlet", "RK4"),
+        ("tab:orange", "tab:green", "tab:blue")
     ):
-
         ax.plot(
             normalized_times,
             results[name]["signed_error"],
             color=color,
-            linewidth=1.3
+            linewidth=1.35
         )
-
         ax.axhline(
-            0,
-            color="black",
-            linestyle="--",
-            linewidth=0.8,
-            alpha=0.6
+            0.0, color="0.35",
+            linestyle="--", linewidth=0.8
         )
-
-        ax.set_title(name, fontsize=12)
-
-        ax.set_ylabel("Signed error")
-
+        ax.set_title(name, fontsize=11, pad=5)
+        ax.grid(True, which="major", alpha=0.22)
         ax.ticklabel_format(
-            axis="y",
-            style="sci",
-            scilimits=(0, 0)
+            axis="y", style="sci", scilimits=(0, 0)
         )
 
-        ax.grid(
-            True,
-            linestyle=":",
-            alpha=0.35
-        )
+    axes[-1].set_xlabel("Time / initial orbital period")
 
-    axes[-1].set_xlabel(
-        "Time / initial orbital period",
-        fontsize=12
+    fig2.supylabel(
+        "Signed relative energy error",
+        x=0.025, fontsize=10
     )
 
     fig2.suptitle(
         "Signed Energy Deviation by Numerical Method",
-        fontsize=14
+        fontsize=13, y=0.985
     )
 
-    fig2.tight_layout()
+    fig2.subplots_adjust(
+        left=0.14, right=0.98,
+        top=0.92, bottom=0.09, hspace=0.38
+    )
 
     fig2.savefig(
         figures_dir / "energy_deviation.pdf",
@@ -314,8 +300,7 @@ def main():
 
     fig2.savefig(
         figures_dir / "energy_deviation.png",
-        dpi=300,
-        bbox_inches="tight"
+        dpi=220, bbox_inches="tight"
     )
 
     print("\nFILES GENERATED")
