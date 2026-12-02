@@ -1,0 +1,223 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=24mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,amssymb,booktabs,graphicx,microtype,xcolor,hyperref,fancyhdr}
+\definecolor{navy}{HTML}{18354D}
+\hypersetup{colorlinks=true,linkcolor=navy,urlcolor=navy,citecolor=navy,pdftitle={Numerical Simulation and Computational Optimization of Electrostatic Fields},pdfauthor={Zheng Yi Hang Giacomo}}
+\pagestyle{fancy}\fancyhf{}\lhead{\small Electric Field Simulator}\rhead{\small Technical report}\cfoot{\thepage}\setlength{\headheight}{14pt}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\newcommand{\R}{\mathbf r}\newcommand{\E}{\mathbf E}\newcommand{\vct}{\mathbf v}\newcommand{\dt}{\Delta t}
+\newcommand{\fig}[3]{\begin{center}\includegraphics[width=#1\linewidth]{figures/#2.pdf}\\[-1mm]\small #3\end{center}}
+\begin{document}
+\thispagestyle{empty}
+\vspace*{16mm}
+{\color{navy}\large INDEPENDENT UNDERGRADUATE PROJECT\par}
+\vspace{7mm}
+{\Huge\bfseries\raggedright Numerical Simulation and\\ Computational Optimization\\ of Electrostatic Fields\par}
+\vspace{6mm}
+{\Large Convergence, orbital dynamics and performance of numerical algorithms\par}
+\vspace{10mm}
+{\large Zheng Yi Hang Giacomo\par}
+\vspace{2mm}
+{\large Technical report --- December 2026\par}
+\href{https://github.com/zhenggiacomo682-lgtm/electric-field-visualizer}{Project repository: electric-field-visualizer}
+\vspace{9mm}\hrule\vspace{5mm}
+\section*{Abstract}
+This project implements an interactive Python simulator for the electric fields and potentials of stationary point charges, with test-particle motion restricted to a plane. Five computational experiments assess spatial field reconstruction, temporal convergence, orbital trajectories, long-term energy conservation and the performance of two field evaluation algorithms. Centered finite differences produce empirical convergence orders of 2.057 and 1.979 for the mean and maximum field errors. For an analytical circular Coulomb orbit, explicit Euler, velocity Verlet and classical fourth-order Runge--Kutta (RK4) yield temporal convergence orders of 0.976, 2.000 and 4.074, respectively, over selected step-size ranges. Over 100 reference orbital periods, Verlet exhibits bounded oscillations in energy error, while RK4 exhibits a small negative drift and Euler a substantial positive drift. NumPy vectorization reduces mean execution time by a factor of 81.18 on a grid of one million points, with numerical agreement between the two field solvers in the tested configurations. The study distinguishes numerical accuracy, long-term geometric behavior and runtime efficiency; it does not claim a new physical model or integration algorithm.
+\vspace{3mm}
+\textbf{Keywords:} computational electrostatics; finite differences; numerical integration; convergence; velocity Verlet; vectorization.
+\vfill
+\newpage
+\section{Introduction and mathematical model}
+An interactive simulator can make electrostatic configurations easier to inspect, but visual agreement alone is insufficient to establish numerical accuracy. The purpose of this study is to compare numerical calculations against known analytical solutions and to measure the cost of evaluating electric fields on increasingly fine grids. The software combines a field solver, potential calculation, particle dynamics and a graphical interface. The experiments in this report evaluate the numerical backend rather than the graphical rendering pipeline.
+
+\subsection{Electrostatic field and potential}
+Let $M$ stationary source charges $Q_j$ occupy positions $\R_j\in\mathbb R^2$. The model uses the three-dimensional Coulomb law restricted to a plane, not the Green's function of intrinsically two-dimensional electrostatics. For an observation point $\R$ distinct from all source positions,
+\begin{align}
+\E(\R)&=k_e\sum_{j=1}^M Q_j\frac{\R-\R_j}{\|\R-\R_j\|^3},\\
+V(\R)&=k_e\sum_{j=1}^M\frac{Q_j}{\|\R-\R_j\|},\qquad k_e=8.9875517923\times10^9\ \mathrm{N\,m^2/C^2}.
+\end{align}
+By differentiating $1/\|\R-\R_j\|$, one obtains $\E=-\nabla V$. The code evaluates these expressions by superposition. At exact source locations the grid solvers mark values as NaN; the point-particle probe raises an error at active charge locations.
+
+\subsection{Dynamics and conserved energy}
+A test particle of mass $m>0$ and charge $q$ is assumed not to affect the source charges. Newton's law yields
+\begin{equation}
+ m\ddot{\R}=q\E(\R),\qquad
+ \dot{\mathbf y}=f(\mathbf y)=\begin{pmatrix}\vct\\q\E(\R)/m\end{pmatrix},\quad \mathbf y=(\R,\vct).
+\end{equation}
+For stationary sources, mechanical energy is $H=\tfrac12 m\|\vct\|^2+qV(\R)$. In a smooth region of the field,
+\begin{equation}
+\frac{dH}{dt}=m\vct\cdot\dot{\vct}+q\nabla V\cdot\vct=q\vct\cdot(\E+\nabla V)=0.
+\end{equation}
+Thus energy conservation provides an independent diagnostic of numerical integration. Magnetic forces, radiation, relativistic corrections and particle back-reaction are outside the model.
+
+\subsection{Implementation}
+The source modules \texttt{electrostatics.py}, \texttt{field\_solver.py} and \texttt{numerical\_methods.py} handle field evaluation and reconstruction. The modules \texttt{particle\_dynamics.py}, \texttt{field\_probe.py} and \texttt{energy.py} provide the integrators, local field evaluation and energy diagnostics. The benchmark scripts use these backend functions directly. The interactive application is a separate layer and its frame rate is not measured by the field-solver experiment.
+\newpage
+\section{Numerical integration and experimental design}
+For the autonomous first-order system $\dot{\mathbf y}=f(\mathbf y)$, explicit Euler advances the solution by
+\begin{equation}
+\mathbf y_{n+1}=\mathbf y_n+\dt f(\mathbf y_n).
+\end{equation}
+The method uses one derivative evaluation per step and has global order one. Classical RK4 uses
+\begin{align}
+k_1&=f(\mathbf y_n), & k_2&=f(\mathbf y_n+\tfrac{\dt}{2}k_1),\\
+k_3&=f(\mathbf y_n+\tfrac{\dt}{2}k_2), & k_4&=f(\mathbf y_n+\dt k_3),\\
+\mathbf y_{n+1}&=\mathbf y_n+\tfrac{\dt}{6}(k_1+2k_2+2k_3+k_4).
+\end{align}
+Its global order is four for sufficiently smooth solutions. For position-dependent acceleration $\mathbf a(\R)=q\E(\R)/m$, velocity Verlet advances position and velocity as
+\begin{align}
+\R_{n+1}&=\R_n+\dt\vct_n+\tfrac12\dt^2\mathbf a(\R_n),\\
+\vct_{n+1}&=\vct_n+\tfrac{\dt}{2}[\mathbf a(\R_n)+\mathbf a(\R_{n+1})].
+\end{align}
+Verlet has global order two and is symplectic for separable Hamiltonian systems with a fixed step size. Symplecticity concerns preservation of the phase-space structure; it does not imply exact conservation of the original energy. The implementation evaluates the acceleration twice per step, without caching the previous value. RK4 uses four derivative evaluations. These costs matter when comparing methods at equal runtime rather than equal step size.
+
+\subsection{Analytical reference orbit}
+The three orbital experiments use a stationary source at the origin with $Q=-5\times10^{-9}$ C, a particle with $q=10^{-9}$ C and $m=10^{-9}$ kg, and initial radius $R=2$ m. The initial conditions are $\R(0)=(R,0)$ and $\vct(0)=(0,v_0)$. Equating Coulomb attraction and centripetal acceleration gives
+\begin{equation}
+v_0=\sqrt{\frac{k_e|Qq|}{mR}},\quad \omega=\frac{v_0}{R},\quad T=\frac{2\pi}{\omega}\approx2.65106\ \mathrm{s}.
+\end{equation}
+The exact trajectory is $\R_*(t)=R(\cos\omega t,\sin\omega t)$. This analytical solution is used as a reference without numerical integration. The temporal convergence and trajectory experiments run to $T$; the energy experiment runs to $100T$. The latter denotes elapsed reference periods, not necessarily 100 actual revolutions for an inaccurate numerical trajectory.
+
+\subsection{Estimating convergence}
+If an error behaves as $e(h)\approx Ch^p$, then $\log e(h)\approx\log C+p\log h$. The exponent is estimated by ordinary least squares in logarithmic coordinates using \texttt{numpy.polyfit}. The same procedure applies to time steps and spatial grid spacing. Since each fit uses a finite set of measurements, the reported exponents describe the ranges tested here.
+\newpage
+\section{Spatial convergence of electric field reconstruction}
+The field is reconstructed from a sampled potential and compared with the direct Coulomb field. The computational domain is $[-5,5]^2$ m, with two charges $+2$ nC and $-2$ nC at $(-1,0)$ and $(1,0)$ m. For an $n\times n$ uniform grid including both endpoints, $h=10/(n-1)$ m. The interior centered difference is
+\begin{equation}
+E_x(x,y)\approx-\frac{V(x+h,y)-V(x-h,y)}{2h},
+\end{equation}
+with the analogous formula for $E_y$. Taylor expansion about $(x,y)$ gives a leading truncation term $-h^2\partial_x^3 V/6$. The implementation calls \texttt{np.gradient} with \texttt{edge\_order=2}, using second-order one-sided differences at the domain boundary.
+
+The error mask excludes nonfinite values and points within 0.5 m of either source, where singular behavior could dominate the test. On the remaining set $\mathcal I_h$, of cardinality $K_h$, the errors are
+\begin{equation}
+e_i=\|\E_i-\E_{h,i}\|,\quad e_{\rm mean}=K_h^{-1}\sum_{i\in\mathcal I_h}e_i,\quad e_{\max}=\max_{i\in\mathcal I_h}e_i.
+\end{equation}
+\fig{0.86}{spatial_convergence}{Figure 1. Mean and maximum field error; dashed lines indicate second-order reference slopes.}
+\begin{center}\small
+\begin{tabular}{rrrr}\toprule
+$n$ & $h$ (m) & Mean error (N/C) & Maximum error (N/C)\\\midrule
+50&0.204082&0.157391&12.5356\\
+100&0.101010&0.0289955&2.10966\\
+200&0.050251&0.00735782&0.618032\\
+500&0.020040&0.00118296&0.108996\\
+1000&0.010010&0.000296484&0.0281626\\\bottomrule
+\end{tabular}\end{center}
+The five-grid regressions yield $p_{\rm mean}=2.0571$ and $p_{\max}=1.9792$, consistent with second-order differentiation away from singularities. The mask is applied at evaluation points, not to the full differentiation stencil; coarse-grid stencils can approach a source more closely. The experiment therefore validates reconstruction on this sampled, masked domain only.
+\newpage
+\section{Temporal convergence}
+Each integrator is applied to the reference orbit over one period, with $L$ equal to 100, 200, 400, 800, 1600, 3200, 6400 or 12800 steps and $\dt=T/L$. For each run, the maximum Euclidean position error is
+\begin{equation}
+e(\dt)=\max_{0\le n\le L}\|\R_n-\R_*(n\dt)\|.
+\end{equation}
+The Euler and Verlet fits use $L=800$ through $12800$ to focus on finer steps. The RK4 fit uses $L=100$ through $3200$ to avoid the smallest errors, where finite precision may distort the slope. All measurements remain visible in the figure. Dashed theoretical references are anchored at $L=800$.
+\fig{0.94}{temporal_convergence}{Figure 2. Maximum trajectory error as a function of time step.}
+\begin{center}\small
+\begin{tabular}{rrrr}\toprule
+Steps & Euler (m) & Verlet (m) & RK4 (m)\\\midrule
+100&4.5113&$1.7254\,10^{-2}$&$6.0962\,10^{-6}$\\
+200&2.8570&$4.3181\,10^{-3}$&$3.3084\,10^{-7}$\\
+400&1.6412&$1.0798\,10^{-3}$&$1.9291\,10^{-8}$\\
+800&0.88313&$2.6997\,10^{-4}$&$1.1658\,10^{-9}$\\
+1600&0.45825&$6.7495\,10^{-5}$&$7.1737\,10^{-11}$\\
+3200&0.23340&$1.6874\,10^{-5}$&$4.3952\,10^{-12}$\\
+6400&0.11778&$4.2184\,10^{-6}$&$2.9047\,10^{-13}$\\
+12800&0.05916&$1.0546\,10^{-6}$&$1.1687\,10^{-13}$\\\bottomrule
+\end{tabular}\end{center}
+The estimated orders are 0.975989 (Euler), 1.999993 (Verlet) and 4.073705 (RK4), consistent with the expected values 1, 2 and 4. The flattening of the RK4 curve at very small steps is consistent with round-off effects; a higher-precision experiment would be needed to isolate their contribution. The different fit intervals must be retained when reproducing these results.
+\newpage
+\section{Orbital trajectory comparison}
+The three methods are run at a common step size $\dt=T/1000$. Two error measures distinguish spatial displacement at a given instant from changes in orbital radius:
+\begin{equation}
+e_p(t_n)=\|\R_n-\R_*(t_n)\|,\qquad e_r(t_n)=\|\R_n\|-R.
+\end{equation}
+An orbit can have negligible radial error but substantial angular phase error. Thus $e_p$ and $e_r$ convey different information.
+\fig{0.79}{trajectory_comparison}{Figure 3. Numerical trajectories and the analytical circular orbit over one reference period.}
+\begin{center}\small
+\begin{tabular}{lrrr}\toprule
+Method & Maximum $e_p$ (m) & Final $e_p$ (m) & Maximum $|e_r|$ (m)\\\midrule
+Euler&0.717065&0.717065&0.153777\\
+Verlet&$1.72785\,10^{-4}$&$1.65364\,10^{-4}$&$3.94780\,10^{-5}$\\
+RK4&$4.74348\,10^{-10}$&$4.64953\,10^{-10}$&$9.91300\,10^{-11}$\\\bottomrule
+\end{tabular}\end{center}
+Euler visibly departs from the reference circle. Verlet and RK4 appear superimposed on the analytical solution at this plotting scale. Their differences must be assessed quantitatively rather than through visual inspection alone. Note that the maximum and final position errors need not coincide, as demonstrated by Verlet and RK4.
+\newpage
+\subsection{Position and radial deviations}
+\fig{0.91}{trajectory_errors}{Figure 4. Position error (top) and signed radial deviation (bottom). The radial axis uses a symmetric logarithmic scale with a linear threshold of $10^{-12}$ m.}
+The upper panel resolves the large difference in accuracy that is hidden when trajectories overlap. Euler accumulates substantial position error; Verlet remains much closer to the analytical trajectory; RK4 has the lowest maximum position error at this fixed step size. The lower panel shows outward radial displacement for Euler, small bounded radial variation for Verlet over the observed period, and a much smaller negative radial deviation for RK4.
+
+The two diagnostics are deliberately not interchangeable. If the numerical radius were exact while its angle differed from the analytical angle by $\delta\theta$, the position error would be $2R|\sin(\delta\theta/2)|$ even though $e_r=0$. Consequently a good-looking orbital shape does not guarantee correct time evolution. These experiments compare equal step sizes, not equal numbers of force evaluations or equal CPU time.
+\newpage
+\section{Long-term energy conservation}
+The orbit is integrated for $100T$ with 1000 steps per reference period (100,000 steps per method). The initial mechanical energy is $H_0=-1.1234439740\times10^{-8}$ J. Define the signed and absolute relative energy deviations by
+\begin{equation}
+\delta_H(t_n)=\frac{H_n-H_0}{|H_0|},\qquad \varepsilon_H(t_n)=|\delta_H(t_n)|.
+\end{equation}
+The absolute metric captures magnitude while the signed metric indicates artificial energy gain or loss. Exact zeros are omitted from logarithmic plots. Summary statistics are computed over all stored states, including the initial state.
+\fig{0.93}{energy_conservation}{Figure 5. Absolute relative energy deviation during 100 reference periods.}
+\begin{center}\small
+\begin{tabular}{lrrr}\toprule
+Method & Maximum $\varepsilon_H$ & RMS $\varepsilon_H$ & Final $\delta_H$\\\midrule
+Euler&0.656750&0.543221&$+0.656750$\\
+Verlet&$3.89646\,10^{-10}$&$2.38602\,10^{-10}$&$+3.18077\,10^{-14}$\\
+RK4&$1.71001\,10^{-10}$&$9.87392\,10^{-11}$&$-1.71001\,10^{-10}$\\\bottomrule
+\end{tabular}\end{center}
+Euler increases the energy by about 65.7\% relative to the magnitude of the initial binding energy. RK4 has the smallest maximum and RMS energy deviations in this 100-period run. Verlet behaves differently: its energy error oscillates with nearly constant amplitude and returns close to the initial value at the final time. These results describe this orbit and step size; they do not rank the two methods for every problem.
+\newpage
+\subsection{Signed energy deviation}
+\fig{0.86}{energy_deviation}{Figure 6. Signed relative energy deviation for each method. Vertical scales are different and should not be compared directly.}
+The signed diagnostic shows a positive drift for Euler and a nearly linear negative drift for RK4. Verlet exhibits an oscillatory error with no evident secular drift over the measured interval. This is consistent with the structure-preserving nature of a fixed-step symplectic method applied to smooth conservative dynamics. The orbit is especially favorable and the energy errors are very small; longer runs, eccentric orbits and varying step sizes would be useful to assess the generality of this behavior. An energy diagnostic alone also cannot quantify orbital phase accuracy.
+\newpage
+\section{Computational performance}
+The original solver loops over grid points in Python and sums the fields of the source charges at each point. The vectorized implementation loops over charges and applies NumPy array operations to all grid points simultaneously. With $N=n^2$ grid points and $M$ charges, both perform $O(MN)$ arithmetic work. For a fixed number of charges, the theoretical scaling with $N$ is linear; vectorization mainly reduces Python interpreter overhead and changes the constant factors. It also introduces temporary arrays, so memory traffic can become important at large resolutions.
+
+\subsection{Benchmark protocol}
+The dipole configuration and grids from Section 3 are reused. Both implementations are warmed up on a $20\times20$ grid; grid creation and numerical validation occur outside the timed interval. Five calls to each solver at each resolution are timed using \texttt{time.perf\_counter}, alternating the execution order. Each field component is compared using \texttt{np.allclose} with relative and absolute tolerances $10^{-10}$ and matching NaNs permitted. All comparisons pass, and the reported maximum finite difference is zero at each of the five tested resolutions. The two implementations therefore agree for the configurations examined here; other charge arrangements and grid sizes would require their own checks.
+
+For elapsed times $t_i$, the sample mean and standard deviation are\[\bar t=\frac15\sum_i t_i,\qquad s=\sqrt{\frac14\sum_i(t_i-\bar t)^2}.\] The speedup is $S=\bar t_{\rm original}/\bar t_{\rm vec}$. Measurements were recorded on Windows 11 (build 26200), Intel64 Family 6 Model 154 Stepping 3, Python 3.14.3 and NumPy 2.5.5. Exact CPU model, RAM and background load were not recorded.
+\fig{0.85}{field_solver_performance}{Figure 7. Mean execution times with sample standard deviation error bars.}
+The fitted exponents are $p=1.049923$ for the original solver and $p=1.099230$ for the vectorized solver. These estimates are broadly consistent with linear scaling in $N$ over the observed range, but noisy timings and a small set of resolutions limit the precision of the fits.
+\newpage
+\subsection{Speedup and timing variability}
+\fig{0.94}{field_solver_speedup}{Figure 8. Speedup calculated from the ratio of mean execution times at each grid resolution.}
+\begin{center}\small
+\begin{tabular}{rrrrr}\toprule
+$n$ & Original mean (s) & Vectorized mean (s) & Mean ratio & Median ratio\\\midrule
+50&0.020199&0.000224&90.18&95.16\\
+100&0.082147&0.000620&132.58&131.65\\
+200&0.781471&0.004583&170.52&111.83\\
+500&1.937573&0.022908&84.58&84.81\\
+1000&12.843188&0.158210&81.18&84.90\\\bottomrule
+\end{tabular}\end{center}
+The median ratio is the ratio of the two sample medians, included as a descriptive robustness check. At $n=1000$, the mean runtime decreases from 12.843 s to 0.158 s, a 98.77\% reduction. However, the original solver has a sample standard deviation of 8.301 s and the vectorized solver 0.0913 s. At $n=200$, the original timings range from 0.312 to 1.870 s; this produces a mean-based speedup of 170.52 compared with a median-based ratio of approximately 112. The unusually high value at $n=200$ is sensitive to the spread in the original solver timings and should be interpreted with that variability in mind.
+
+Cache effects, temporary allocations and system load are plausible influences, but the experiment does not identify their individual contributions. Further repetitions, randomized ordering, controlled background activity and memory profiling would make the performance claims more robust. No timing of the final PyQtGraph rendering path is included in these results.
+\newpage
+\section{Conclusions and limitations}
+The numerical experiments show agreement with established orders of convergence for spatial field reconstruction and three time integration methods in the tested electrostatic system. RK4 gives the smallest position error at the chosen fixed step size. Velocity Verlet exhibits bounded energy oscillations over the recorded long-term trajectory, whereas explicit Euler and RK4 display drift of different magnitudes. Array vectorization substantially accelerates the field evaluation for all tested grids while preserving agreement with the original implementation.
+
+The results are limited to a stationary dipole for spatial and performance studies and a circular orbit in a central Coulomb field for dynamics. They do not establish accuracy near point-charge singularities, across arbitrary source configurations, or for close encounters and noncircular orbits. The timing comparison is specific to one machine and five repetitions. A comparison at equal runtime, eccentric-orbit tests and systematic timing under controlled load are useful next steps. The project focuses on implementing, comparing and testing established numerical methods.
+
+\section{Reproducibility}
+From the repository root, install the declared dependencies in a compatible Python environment and execute the updated benchmark scripts used to generate the supplied outputs:
+\begin{verbatim}
+python -m pip install -r requirements.txt
+python -m benchmarks.convergence_analysis
+python -m benchmarks.temporal_convergence
+python -m benchmarks.trajectory_comparison
+python -m benchmarks.energy_conservation
+python -m benchmarks.benchmark_field_solver
+\end{verbatim}
+The benchmark scripts write their numerical outputs to \texttt{report/data/} and \texttt{report/figures/}. The commands above are the workflow I used to generate the results in this report. The report-specific benchmark updates should be published alongside the simulator if the complete analysis is to be reproduced from the public repository. Execution times will vary with the hardware and the system load.
+
+\subsection*{Code availability}
+The simulator source code is publicly available in the \href{https://github.com/zhenggiacomo682-lgtm/electric-field-visualizer}{Electric Field Simulator GitHub repository}. The report includes the numerical results and the data used to produce its figures.
+
+\section*{Background references}
+\begin{enumerate}\small
+\item D. J. Griffiths, \textit{Introduction to Electrodynamics}, 4th ed., Pearson, 2013. (Electrostatic field and potential.)
+\item E. Hairer, S. P. Nørsett and G. Wanner, \textit{Solving Ordinary Differential Equations I: Nonstiff Problems}, 2nd ed., Springer, 1993. (Classical integration methods and convergence.)
+\item E. Hairer, C. Lubich and G. Wanner, \textit{Geometric Numerical Integration}, 2nd ed., Springer, 2006. (Symplectic methods and long-term behavior.)
+\item C. R. Harris et al., ``Array programming with NumPy,'' \textit{Nature} 585, 357--362 (2020). \href{https://doi.org/10.1038/s41586-020-2649-2}{DOI link}.
+\end{enumerate}
+\end{document}

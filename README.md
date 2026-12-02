@@ -225,3 +225,11 @@ Maximum relative energy error for Verlet: 3.89608e-10.
 All 10 numerical test modules executed successfully.
 Rendering benchmark validation: PASSED.
 
+
+## Technical Report
+
+The mathematical formulation, numerical methods, convergence analysis,
+energy conservation experiments and computational benchmarks are
+documented in the accompanying technical report.
+
+[Read the full technical report (PDF)](report/report.pdf)

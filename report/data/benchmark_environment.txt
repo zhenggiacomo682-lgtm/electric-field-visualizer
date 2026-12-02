@@ -1,0 +1,7 @@
+Platform: Windows-11-10.0.26200-SP0
+Processor: Intel64 Family 6 Model 154 Stepping 3, GenuineIntel
+Python: 3.14.3
+NumPy: 2.5.5
+Repetitions: 5
+Original scaling exponent: 1.049923
+Vectorized scaling exponent: 1.099230
