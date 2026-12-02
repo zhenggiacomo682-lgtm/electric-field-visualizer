@@ -1,4 +1,4 @@
-# Electric Field Simulator
+﻿# Electric Field Simulator
 
 An interactive scientific computing application for visualizing
 electrostatic fields and investigating charged-particle dynamics
@@ -232,4 +232,5 @@ The mathematical formulation, numerical methods, convergence analysis,
 energy conservation experiments and computational benchmarks are
 documented in the accompanying technical report.
 
-[Read the full technical report (PDF)](report/report.pdf)
+[Read the full technical report (PDF)](report/report-electric.pdf)
+
