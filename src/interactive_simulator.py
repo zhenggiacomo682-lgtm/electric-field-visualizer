@@ -1,8 +1,11 @@
 import time
 import numpy as np
-import pyqtgraph as pg
-
+from concurrent.futures import ThreadPoolExecutor
+from numba import njit
+from PIL import Image, ImageDraw
+from matplotlib import colormaps
 from PySide6 import QtCore, QtWidgets
+import pyqtgraph as pg
 from src.particle_simulator import ParticleSimulator
 from src.field_probe import calculate_probe_values
 
@@ -14,12 +17,136 @@ pg.setConfigOptions(
 )
 
 
+@njit(cache=True, nogil=True)
+def field_at(x, y, charges, positions):
+    ex = 0.0
+    ey = 0.0
+    for i in range(len(charges)):
+        dx = x - positions[i, 0]
+        dy = y - positions[i, 1]
+        r2 = dx*dx + dy*dy
+        if charges[i] != 0 and r2 < 1e-12:
+            return 0.0, 0.0
+        if charges[i] != 0:
+            f = 8.9875517923e9 * charges[i] / (r2 * np.sqrt(r2))
+            ex += f*dx
+            ey += f*dy
+    return ex, ey
+
+
+@njit(cache=True, nogil=True)
+def trace_streamlines(charges, positions, bounds, nx, ny):
+    xmin, xmax, ymin, ymax = bounds
+    w, h = xmax-xmin, ymax-ymin
+    step = min(w/nx, h/ny)*0.28
+    occupied = np.zeros((ny, nx), np.uint8)
+    paths = np.zeros((nx*ny, 801, 3))
+    lengths = np.zeros(nx*ny, np.int32)
+    count = 0
+    for ring in range((max(nx, ny)+1)//2):
+        for iy in range(ny):
+            for ix in range(nx):
+                if min(ix, iy, nx-1-ix, ny-1-iy) != ring or occupied[iy, ix]:
+                    continue
+                sx = xmin+(ix+0.5)*w/nx
+                sy = ymin+(iy+0.5)*h/ny
+                path = np.zeros((801, 3))
+                ex, ey = field_at(sx, sy, charges, positions)
+                path[400] = sx, sy, np.hypot(ex, ey)
+                lo, hi = 400, 400
+                for sign in (-1, 1):
+                    x, y = sx, sy
+                    for j in range(1, 401):
+                        ex, ey = field_at(x, y, charges, positions)
+                        m = np.hypot(ex, ey)
+                        if m < 1e-15:
+                            break
+                        mx, my = x+sign*step*ex/(2*m), y+sign*step*ey/(2*m)
+                        ex, ey = field_at(mx, my, charges, positions)
+                        m = np.hypot(ex, ey)
+                        if m < 1e-15:
+                            break
+                        x += sign*step*ex/m
+                        y += sign*step*ey/m
+                        if not (xmin <= x < xmax and ymin <= y < ymax):
+                            break
+                        cx, cy = int((x-xmin)/w*nx), int((y-ymin)/h*ny)
+                        if occupied[cy, cx]:
+                            break
+                        near = False
+                        for k in range(len(charges)):
+                            if charges[k] != 0 and np.hypot(x-positions[k,0], y-positions[k,1]) < step:
+                                near = True
+                                break
+                        if near:
+                            break
+                        idx = 400+sign*j
+                        ex, ey = field_at(x, y, charges, positions)
+                        path[idx] = x, y, np.hypot(ex, ey)
+                        lo, hi = min(lo, idx), max(hi, idx)
+                if hi-lo < 5:
+                    continue
+                n = hi-lo+1
+                paths[count, :n] = path[lo:hi+1]
+                lengths[count] = n
+                count += 1
+                for j in range(lo, hi+1):
+                    cx = int((path[j,0]-xmin)/w*nx)
+                    cy = int((path[j,1]-ymin)/h*ny)
+                    if 0 <= cx < nx and 0 <= cy < ny:
+                        occupied[cy,cx] = 1
+    return paths[:count], lengths[:count]
+
+
+def render_streamlines(charges, positions, bounds):
+    start = time.perf_counter()
+    xmin, xmax, ymin, ymax = bounds
+    ratio = (xmax-xmin)/(ymax-ymin)
+    width = int(np.clip(850*ratio, 400, 1400))
+    height = int(np.clip(width/ratio, 300, 1200))
+    nx = int(np.clip(40*np.sqrt(ratio), 20, 70))
+    ny = int(np.clip(40/np.sqrt(ratio), 20, 70))
+    paths, lengths = trace_streamlines(charges, positions, bounds, nx, ny)
+    image = Image.new('RGBA', (width*2, height*2))
+    draw = ImageDraw.Draw(image)
+    palette = (colormaps['turbo'](np.linspace(0.10, 0.90, 256))*255).astype(np.uint8)
+    for path, n in zip(paths, lengths):
+        p = path[:n]
+        xy = np.column_stack(((p[:,0]-xmin)/(xmax-xmin)*(width*2-1), (ymax-p[:,1])/(ymax-ymin)*(height*2-1)))
+        values = np.clip((np.log10(np.maximum(p[:,2], 0.001))+3)/6, 0, 1)
+        colors = palette[(values*255).astype(int)]
+        for j in range(n-1):
+            draw.line([tuple(xy[j]), tuple(xy[j+1])], fill=tuple(colors[j]), width=int(3+3*values[j]))
+        j = n//2
+        direction = xy[j+1]-xy[j-1]
+        norm = np.linalg.norm(direction)
+        if norm > 0:
+            direction /= norm
+            tip = xy[j]+direction*11
+            base = xy[j]-direction*15
+            side = np.array([-direction[1], direction[0]])*8
+            draw.polygon([tuple(tip), tuple(base+side), tuple(base-side)], fill=tuple(colors[j]))
+    rgba = np.asarray(image.resize((width,height), Image.Resampling.LANCZOS))[::-1].copy()
+    return rgba, (time.perf_counter()-start)*1000
+
+
+class ScrollSafeSpinBox(QtWidgets.QDoubleSpinBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class ScrollSafeComboBox(QtWidgets.QComboBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class SimulationView(pg.ViewBox):
 
     def __init__(self, simulator):
         super().__init__()
         self.simulator = simulator
         self.dragged_charge = None
+        self.dragged_particle = False
 
     def mouseDragEvent(self, event, axis=None):
         if event.button() != QtCore.Qt.MouseButton.LeftButton:
@@ -28,12 +155,40 @@ class SimulationView(pg.ViewBox):
 
         if event.isStart():
             point = self.mapSceneToView(event.buttonDownScenePos())
+
+            particle = self.simulator.particle
+
+            if particle is not None and not particle.running:
+                position = particle.get_position()
+                distance = np.linalg.norm(
+                    position - np.array([point.x(), point.y()])
+                )
+
+                if distance <= max(self.viewPixelSize()) * 15:
+                    self.dragged_particle = True
+                    self.dragged_charge = None
+                    event.accept()
+                    return
+
             self.dragged_charge = self.simulator.find_charge(
                 point.x(), point.y()
             )
 
             if self.dragged_charge is not None:
                 self.simulator.begin_drag(self.dragged_charge)
+
+        if self.dragged_particle:
+            event.accept()
+            point = self.mapSceneToView(event.scenePos())
+
+            self.simulator.particle_x.setValue(point.x())
+            self.simulator.particle_y.setValue(point.y())
+            self.simulator.create_particle()
+
+            if event.isFinish():
+                self.dragged_particle = False
+
+            return
 
         if self.dragged_charge is None:
             super().mouseDragEvent(event, axis)
@@ -83,6 +238,11 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         self.field_cache_key = None
         self.potential_cache_key = None
 
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.render_future = None
+        self.render_key = None
+        self.render_bounds = None
+        self.failed_key = None
         self.status = "Ready"
 
         self.build_interface()
@@ -95,6 +255,34 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
         self.update_sources()
         self.sync_source_inputs()
+
+        bounds = self.visible_bounds()
+
+        rgba, elapsed = render_streamlines(
+            self.charges.copy(),
+            self.positions.copy(),
+            bounds
+        )
+
+        xmin, xmax, ymin, ymax = bounds
+
+        self.field_image.setImage(
+            rgba, autoLevels=False
+        )
+
+        self.field_image.setRect(
+            QtCore.QRectF(
+                xmin, ymin,
+                xmax - xmin,
+                ymax - ymin
+            )
+        )
+
+        self.field_cache_key = self.cache_key()
+        self.render_time = elapsed
+        self.field_image.show()
+        self.vector_preview.hide()
+
         self.update_field()
 
         self.timer = QtCore.QTimer(self)
@@ -173,7 +361,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         self.plot.setLabel("bottom", "x", units="m")
         self.plot.setLabel("left", "y", units="m")
 
-        self.plot.showGrid(x=True, y=True, alpha=0.10)
+        self.plot.showGrid(x=True, y=True, alpha=0.045)
         self.plot.setAspectLocked(True)
         self.plot.disableAutoRange()
 
@@ -183,6 +371,20 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             padding=0
         )
 
+        self.dashboard = QtWidgets.QLabel(
+            "NO PARTICLE | t = 0.000 s"
+        )
+        self.dashboard.setWordWrap(True)
+        self.dashboard.setStyleSheet(
+            "background: #161b22;"
+            "border: 1px solid #30363d;"
+            "border-radius: 6px;"
+            "padding: 10px;"
+            "font-family: Consolas;"
+            "font-size: 13px;"
+            "color: #e6edf3;"
+        )
+        left_layout.addWidget(self.dashboard)
         left_layout.addWidget(self.plot, 1)
 
         self.potential_image = pg.ImageItem()
@@ -207,6 +409,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         self.potential_image.hide()
 
         self.contours = []
+        self.potential_labels = []
 
         for _ in range(13):
             contour = pg.IsocurveItem(
@@ -219,42 +422,20 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             contour.hide()
             self.contours.append(contour)
 
-        self.field_colors = [
-            "#4145ab",
-            "#3865df",
-            "#2697f0",
-            "#22c7df",
-            "#35dbad",
-            "#68df65",
-            "#b5e346",
-            "#f2df38",
-            "#ffb52e",
-            "#ff8130",
-            "#f54b35",
-            "#df2935"
-        ]
-
-        self.field_curves = []
-
-        for color in self.field_colors:
-            curve = pg.PlotDataItem(
-                pen=pg.mkPen(color, width=1.35),
-                connect="finite",
-                antialias=True
+            label = pg.TextItem(
+                anchor=(0.5, 0.5),
+                color="#e6edf3",
+                fill=pg.mkBrush(13, 17, 23, 235)
             )
+            label.setZValue(4)
+            self.plot.addItem(label, ignoreBounds=True)
+            label.hide()
+            self.potential_labels.append(label)
 
-            curve.setZValue(1)
-            self.plot.addItem(curve)
-            self.field_curves.append(curve)
-
-        self.field_arrows = pg.PlotDataItem(
-            pen=pg.mkPen("#b8e4ed", width=1.2),
-            connect="finite",
-            antialias=True
-        )
-
-        self.field_arrows.setZValue(2)
-        self.plot.addItem(self.field_arrows)
+        self.field_image = pg.ImageItem()
+        self.field_image.setZValue(1)
+        self.plot.addItem(self.field_image, ignoreBounds=True)
+        self.field_image.hide()
 
         self.vector_preview = pg.PlotDataItem(
             pen=pg.mkPen("#38bdf8", width=1),
@@ -274,9 +455,9 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         self.plot.addItem(self.source_markers)
 
         self.selection_marker = pg.ScatterPlotItem(
-            size=25,
+            size=23,
             brush=pg.mkBrush(0, 0, 0, 0),
-            pen=pg.mkPen("#facc15", width=2)
+            pen=pg.mkPen("#ffffff", width=1.5)
         )
 
         self.selection_marker.setZValue(11)
@@ -293,7 +474,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         self.plot.addItem(self.trajectory_item)
 
         self.particle_item = pg.ScatterPlotItem(
-            size=11,
+            size=15,
             brush=pg.mkBrush("#a3e635"),
             pen=pg.mkPen("white", width=1)
         )
@@ -359,27 +540,106 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         left_layout.addLayout(view_controls)
 
         self.color_label = QtWidgets.QLabel(
-            "Field magnitude: blue (weak) → red (strong)"
+            "|E|: 0.001 (blue) → 1000 (red) N/C · fixed log scale"
         )
 
         self.color_label.setAlignment(
             QtCore.Qt.AlignmentFlag.AlignCenter
         )
 
-        left_layout.addWidget(self.color_label)
+        self.color_label.hide()
+
+        self.field_scale = pg.PlotWidget()
+        self.field_scale.setFixedHeight(65)
+        self.field_scale.setMouseEnabled(x=False, y=False)
+        self.field_scale.hideButtons()
+        self.field_scale.hideAxis("left")
+        self.field_scale.setMenuEnabled(False)
+
+        self.field_scale.setRange(
+            xRange=(-3, 3),
+            yRange=(0, 1),
+            padding=0
+        )
+
+        self.field_scale.getAxis("bottom").setTicks([
+            [
+                (-3, "0.001"),
+                (-2, "0.01"),
+                (-1, "0.1"),
+                (0, "1"),
+                (1, "10"),
+                (2, "100"),
+                (3, "1000")
+            ]
+        ])
+
+        self.field_scale.setLabel(
+            "bottom", "Electric field magnitude (N/C)"
+        )
+
+        field_colors = (
+            colormaps["turbo"](
+                np.linspace(0.10, 0.90, 256)
+            ) * 255
+        ).astype(np.uint8)
+
+        field_strip = np.tile(
+            field_colors[None, :, :], (8, 1, 1)
+        )
+
+        field_bar = pg.ImageItem()
+        field_bar.setImage(field_strip, autoLevels=False)
+        field_bar.setRect(QtCore.QRectF(-3, 0, 6, 1))
+
+        self.field_scale.addItem(field_bar)
+        self.field_scale.disableAutoRange()
+        left_layout.addWidget(self.field_scale)
+
+        self.voltage_scale = pg.PlotWidget()
+        self.voltage_scale.setFixedHeight(65)
+        self.voltage_scale.setMouseEnabled(x=False, y=False)
+        self.voltage_scale.hideButtons()
+        self.voltage_scale.hideAxis("left")
+        self.voltage_scale.setMenuEnabled(False)
+        self.voltage_scale.setLabel(
+            "bottom", "Electric potential (V)"
+        )
+
+        voltage_colors = (
+            self.potential_colormap.getLookupTable(nPts=256)
+        )
+
+        voltage_strip = np.tile(
+            voltage_colors[None, :, :], (8, 1, 1)
+        )
+
+        self.voltage_bar = pg.ImageItem()
+        self.voltage_bar.setImage(
+            voltage_strip, autoLevels=False
+        )
+        self.voltage_scale.addItem(self.voltage_bar)
+        self.voltage_scale.disableAutoRange()
+
+        left_layout.addWidget(self.voltage_scale)
+        self.voltage_scale.hide()
 
         right_panel = QtWidgets.QWidget()
         right_layout = QtWidgets.QVBoxLayout(right_panel)
 
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setMinimumWidth(310)
-        scroll.setMaximumWidth(420)
+        scroll.setVerticalScrollBarPolicy(
+            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+        )
+        scroll.verticalScrollBar().setSingleStep(30)
+        scroll.setMinimumWidth(340)
+        scroll.setMaximumWidth(400)
         scroll.setWidget(right_panel)
 
         layout.addWidget(scroll, 1)
 
-        source_group = QtWidgets.QGroupBox("SOURCE CHARGE")
+        source_group = QtWidgets.QGroupBox("01 - SOURCE CHARGES")
         source_form = QtWidgets.QFormLayout(source_group)
 
         self.source_x = self.create_spinbox(-2, -10000, 10000)
@@ -388,7 +648,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
         source_form.addRow("x (m)", self.source_x)
         source_form.addRow("y (m)", self.source_y)
-        source_form.addRow("q (nC)", self.source_q)
+        source_form.addRow("Charge (nC)", self.source_q)
 
         self.add_button(
             source_form,
@@ -398,8 +658,17 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
         right_layout.addWidget(source_group)
 
-        particle_group = QtWidgets.QGroupBox("TEST PARTICLE")
+        particle_group = QtWidgets.QGroupBox("02 - TEST PARTICLE")
         particle_form = QtWidgets.QFormLayout(particle_group)
+
+        instructions = QtWidgets.QLabel(
+            "1. Place the particle on the graph.\n"
+            "2. Set its physical parameters.\n"
+            "3. Apply parameters and start."
+        )
+        instructions.setWordWrap(True)
+        instructions.setStyleSheet("color: #94a3b8;")
+        particle_form.addRow(instructions)
 
         self.particle_x = self.create_spinbox(0, -10000, 10000)
         self.particle_y = self.create_spinbox(2, -10000, 10000)
@@ -418,14 +687,14 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             1, 0.000001, 1000000, decimals=6
         )
 
-        particle_form.addRow("x (m)", self.particle_x)
-        particle_form.addRow("y (m)", self.particle_y)
-        particle_form.addRow("vx (m/s)", self.particle_vx)
-        particle_form.addRow("vy (m/s)", self.particle_vy)
-        particle_form.addRow("q (nC)", self.particle_q)
-        particle_form.addRow("m (µg)", self.particle_mass)
+        particle_form.addRow("Initial x (m)", self.particle_x)
+        particle_form.addRow("Initial y (m)", self.particle_y)
+        particle_form.addRow("Velocity x (m/s)", self.particle_vx)
+        particle_form.addRow("Velocity y (m/s)", self.particle_vy)
+        particle_form.addRow("Charge (nC)", self.particle_q)
+        particle_form.addRow("Mass (µg)", self.particle_mass)
 
-        self.integrator = QtWidgets.QComboBox()
+        self.integrator = ScrollSafeComboBox()
 
         self.integrator.addItems(["Euler", "RK4", "Verlet"])
         self.integrator.setCurrentText("RK4")
@@ -438,13 +707,13 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
         self.add_button(
             particle_form,
-            "Apply Initial Conditions",
-            self.create_particle
+            "Apply Particle Parameters",
+            self.apply_particle_parameters
         )
 
         self.add_button(
             particle_form,
-            "Place With Mouse",
+            "Place Particle on Graph",
             self.place_particle
         )
 
@@ -461,23 +730,35 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             self.reset_particle
         )
 
+        self.add_button(
+            particle_form,
+            "Remove Particle",
+            self.remove_particle,
+            "#54252b"
+        )
+
+        self.start_button.setEnabled(False)
+
         right_layout.addWidget(particle_group)
 
-        probe_group = QtWidgets.QGroupBox("FIELD PROBE")
+        probe_group = QtWidgets.QGroupBox("03 - FIELD PROBE")
         probe_layout = QtWidgets.QVBoxLayout(probe_group)
 
         self.probe_label = QtWidgets.QLabel(
-            "Right-click to place probe"
+            "Right-click the graph to measure E and V.\n"
+            "The yellow cross is a measurement probe."
         )
+        self.probe_label.setWordWrap(True)
 
         probe_layout.addWidget(self.probe_label)
         right_layout.addWidget(probe_group)
 
-        data_group = QtWidgets.QGroupBox("SIMULATION DATA")
+        data_group = QtWidgets.QGroupBox("04 - SIMULATION DATA")
         data_layout = QtWidgets.QVBoxLayout(data_group)
 
-        self.data_label = QtWidgets.QLabel("No particle")
+        self.data_label = QtWidgets.QLabel("No test particle placed.")
         self.data_label.setStyleSheet("font-family: Consolas;")
+        self.data_label.setWordWrap(True)
 
         data_layout.addWidget(self.data_label)
         right_layout.addWidget(data_group)
@@ -494,7 +775,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
     def create_spinbox(
         self, value, minimum, maximum, decimals=4
     ):
-        spinbox = QtWidgets.QDoubleSpinBox()
+        spinbox = ScrollSafeSpinBox()
         spinbox.setDecimals(decimals)
         spinbox.setRange(minimum, maximum)
         spinbox.setValue(value)
@@ -547,9 +828,10 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
     def invalidate_cache(self):
         self.field_cache_key = None
         self.potential_cache_key = None
+        self.failed_key = None
 
     def schedule_range_update(self, *args):
-        self.range_timer.start(100)
+        self.range_timer.start(60)
 
     def refresh_visible_field(self):
         self.update_field(fast=self.dragging)
@@ -608,195 +890,6 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
         return potential
 
-    def normalized_field(self, points):
-        field = self.calculate_field(points)
-
-        magnitude = np.linalg.norm(
-            field, axis=-1, keepdims=True
-        )
-
-        return np.divide(
-            field,
-            magnitude,
-            out=np.zeros_like(field),
-            where=magnitude > 1e-12
-        )
-
-    def create_seeds(self):
-        xmin, xmax, ymin, ymax = self.visible_bounds()
-
-        span = min(xmax - xmin, ymax - ymin)
-
-        radius = max(span * 0.018, 0.015)
-
-        seeds = []
-        directions = []
-
-        active = self.charges != 0
-
-        positions = self.positions[active]
-        charges = self.charges[active]
-
-        if not len(charges):
-            return np.empty((0, 2)), np.empty(0)
-
-        maximum_charge = np.max(np.abs(charges))
-
-        for charge, position in zip(charges, positions):
-            if charge < 0 and np.any(charges > 0):
-                continue
-
-            count = int(
-                np.clip(
-                    24 * np.sqrt(abs(charge) / maximum_charge),
-                    8,
-                    32
-                )
-            )
-
-            angles = np.linspace(
-                0, 2 * np.pi, count, endpoint=False
-            )
-
-            offsets = np.column_stack([
-                np.cos(angles),
-                np.sin(angles)
-            ])
-
-            source_seeds = position + radius * offsets
-
-            seeds.extend(source_seeds)
-
-            directions.extend(
-                [1 if charge > 0 else -1] * count
-            )
-
-        margin = span * 0.015
-
-        x_values = np.linspace(
-            xmin + margin, xmax - margin, 13
-        )
-
-        y_values = np.linspace(
-            ymin + margin, ymax - margin, 13
-        )
-
-        boundary = []
-
-        for x in x_values:
-            boundary.extend([
-                [x, ymin + margin],
-                [x, ymax - margin]
-            ])
-
-        for y in y_values[1:-1]:
-            boundary.extend([
-                [xmin + margin, y],
-                [xmax - margin, y]
-            ])
-
-        boundary = np.asarray(boundary)
-
-        field = self.normalized_field(boundary)
-
-        center = np.array([
-            (xmin + xmax) / 2,
-            (ymin + ymax) / 2
-        ])
-
-        inward = center - boundary
-
-        signs = np.where(
-            np.sum(field * inward, axis=1) >= 0,
-            1,
-            -1
-        )
-
-        seeds.extend(boundary)
-        directions.extend(signs)
-
-        seeds = np.asarray(seeds)
-        directions = np.asarray(directions)
-
-        inside = (
-            (seeds[:, 0] >= xmin)
-            & (seeds[:, 0] <= xmax)
-            & (seeds[:, 1] >= ymin)
-            & (seeds[:, 1] <= ymax)
-        )
-
-        return seeds[inside], directions[inside]
-
-    def trace_lines(self, seeds, directions):
-        xmin, xmax, ymin, ymax = self.visible_bounds()
-
-        span = min(xmax - xmin, ymax - ymin)
-
-        step = span / 170
-
-        points = seeds.copy()
-
-        active = np.ones(len(seeds), dtype=bool)
-
-        paths = [points.copy()]
-
-        active_positions = self.positions[
-            self.charges != 0
-        ]
-
-        directions = directions[:, None]
-
-        for _ in range(340):
-            if not np.any(active):
-                break
-
-            indices = np.flatnonzero(active)
-            current = points[indices]
-            signs = directions[indices]
-
-            first = self.normalized_field(current)
-
-            middle = current + signs * step * first / 2
-
-            second = self.normalized_field(middle)
-
-            candidate = current + signs * step * second
-
-            inside = (
-                (candidate[:, 0] >= xmin)
-                & (candidate[:, 0] <= xmax)
-                & (candidate[:, 1] >= ymin)
-                & (candidate[:, 1] <= ymax)
-            )
-
-            moving = (
-                np.linalg.norm(second, axis=1) > 1e-10
-            )
-
-            distances = np.linalg.norm(
-                candidate[:, None, :]
-                - active_positions[None, :, :],
-                axis=2
-            )
-
-            safe = np.all(
-                distances > step * 1.3,
-                axis=1
-            )
-
-            valid = inside & moving & safe
-
-            active[indices[~valid]] = False
-
-            points[indices[valid]] = candidate[valid]
-
-            frame = np.full_like(points, np.nan)
-            frame[active] = points[active]
-
-            paths.append(frame)
-
-        return np.asarray(paths)
-
     def create_arrow_segments(self, points, directions, length):
         points = np.asarray(points)
         directions = np.asarray(directions)
@@ -830,183 +923,47 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
     def update_streamlines(self):
         key = self.cache_key()
-
-        if key == self.field_cache_key:
+        if key == self.field_cache_key or key == self.failed_key:
             return
-
-        if not np.any(self.charges != 0):
-            for curve in self.field_curves:
-                curve.setData([], [])
-
-            self.field_arrows.setData([], [])
-            self.field_cache_key = key
+        if self.render_future is not None:
             return
-
-        seeds, directions = self.create_seeds()
-
-        if not len(seeds):
-            for curve in self.field_curves:
-                curve.setData([], [])
-
-            self.field_arrows.setData([], [])
-            self.field_cache_key = key
-            return
-
-        paths = self.trace_lines(seeds, directions)
-
-        xmin, xmax, ymin, ymax = self.visible_bounds()
-
-        span = min(xmax - xmin, ymax - ymin)
-
-        accepted_paths = []
-        occupied = set()
-
-        spacing = span / 65
-
-        for index in range(paths.shape[1]):
-            path = paths[:, index, :]
-
-            path = path[
-                np.all(np.isfinite(path), axis=1)
-            ]
-
-            if len(path) < 5:
-                continue
-
-            if directions[index] < 0:
-                path = path[::-1]
-
-            cells = np.floor(
-                (path - np.array([xmin, ymin])) / spacing
-            ).astype(int)
-
-            sampled_cells = {
-                tuple(cell) for cell in cells[::3]
-            }
-
-            overlap = len(
-                sampled_cells.intersection(occupied)
-            ) / max(len(sampled_cells), 1)
-
-            if overlap > 0.75:
-                continue
-
-            occupied.update(sampled_cells)
-            accepted_paths.append(path)
-
-        if not accepted_paths:
-            for curve in self.field_curves:
-                curve.setData([], [])
-
-            self.field_arrows.setData([], [])
-            self.field_cache_key = key
-            return
-
-        magnitudes = []
-
-        for path in accepted_paths:
-            magnitude = np.linalg.norm(
-                self.calculate_field(path),
-                axis=1
-            )
-
-            magnitudes.append(magnitude)
-
-        all_magnitudes = np.concatenate(magnitudes)
-
-        reference = max(
-            np.percentile(
-                np.log1p(all_magnitudes), 95
-            ),
-            1e-12
+        self.render_key = key
+        self.render_bounds = self.visible_bounds()
+        self.render_future = self.executor.submit(
+            render_streamlines, self.charges.copy(), self.positions.copy(), self.render_bounds
         )
 
-        color_groups = [
-            [] for _ in self.field_colors
-        ]
-
-        arrow_points = []
-
-        for path, magnitude in zip(
-            accepted_paths, magnitudes
-        ):
-            color_values = np.clip(
-                (
-                    np.log1p(magnitude)
-                    / reference
-                    * len(self.field_colors)
-                ).astype(int),
-                0,
-                len(self.field_colors) - 1
-            )
-
-            start = 0
-
-            for index in range(1, len(path)):
-                if color_values[index] != color_values[start]:
-                    color_groups[
-                        color_values[start]
-                    ].append(path[start:index + 1])
-
-                    start = index
-
-            if start < len(path) - 1:
-                color_groups[
-                    color_values[start]
-                ].append(path[start:])
-
-            if len(path) >= 18:
-                indices = np.arange(
-                    12, len(path) - 5, 42
-                )
-
-                arrow_points.extend(path[indices])
-
-        for curve, group in zip(
-            self.field_curves, color_groups
-        ):
-            if not group:
-                curve.setData([], [])
-                continue
-
-            pieces = []
-
-            for path in group:
-                pieces.append(path)
-                pieces.append(
-                    np.array([[np.nan, np.nan]])
-                )
-
-            coordinates = np.concatenate(pieces)
-
-            curve.setData(
-                coordinates[:, 0],
-                coordinates[:, 1],
-                connect="finite"
-            )
-
-        if arrow_points:
-            arrow_points = np.asarray(arrow_points)
-
-            directions = self.normalized_field(
-                arrow_points
-            )
-
-            arrows = self.create_arrow_segments(
-                arrow_points,
-                directions,
-                span * 0.012
-            )
-
-            self.field_arrows.setData(
-                arrows[:, 0],
-                arrows[:, 1],
-                connect="finite"
-            )
+    def poll_render(self):
+        if self.render_future is None or not self.render_future.done():
+            return
+        future = self.render_future
+        self.render_future = None
+        try:
+            rgba, elapsed = future.result()
+        except Exception as error:
+            self.failed_key = self.render_key
+            self.set_status(f"Rendering error: {error}")
         else:
-            self.field_arrows.setData([], [])
+            if self.render_key == self.cache_key() and not self.dragging:
+                xmin, xmax, ymin, ymax = self.render_bounds
+                self.field_image.setImage(rgba, autoLevels=False)
+                self.field_image.setRect(QtCore.QRectF(xmin, ymin, xmax-xmin, ymax-ymin))
+                self.field_cache_key = self.render_key
+                self.render_time = elapsed
+                self.update_performance_label()
+        if not self.dragging and self.view_mode.currentText() != "Equipotential":
+            ready = self.field_cache_key == self.cache_key()
+            self.field_image.show()
+            self.vector_preview.hide()
+            if not ready:
+                self.update_vector_preview()
+                self.update_streamlines()
 
-        self.field_cache_key = key
+    def closeEvent(self, event):
+        self.timer.stop()
+        self.range_timer.stop()
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        super().closeEvent(event)
 
     def update_vector_preview(self):
         xmin, xmax, ymin, ymax = self.visible_bounds()
@@ -1046,7 +1003,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             where=magnitude > 1e-12
         )
 
-        length = spacing * 0.65
+        length = spacing * 0.65 * np.clip((np.log10(np.maximum(magnitude, 0.001)) + 3) / 6, 0, 1)
 
         tips = points + directions * length
 
@@ -1089,6 +1046,12 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         key = self.cache_key()
 
         if not fast and key == self.potential_cache_key:
+            self.potential_image.setOpacity(
+                0.45 if self.view_mode.currentText() == "Combined"
+                else 0.85
+            )
+            for label in self.potential_labels:
+                label.setVisible(bool(label.toPlainText()))
             return
 
         xmin, xmax, ymin, ymax = self.visible_bounds()
@@ -1136,7 +1099,31 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             )
         )
 
-        self.potential_image.setOpacity(0.85)
+        self.potential_image.setOpacity(
+            0.45 if self.view_mode.currentText() == "Combined"
+            else 0.85
+        )
+
+        self.voltage_bar.setRect(
+            QtCore.QRectF(-limit, 0, 2 * limit, 1)
+        )
+
+        self.voltage_scale.setRange(
+            xRange=(-limit, limit),
+            yRange=(0, 1),
+            padding=0
+        )
+
+        self.voltage_scale.getAxis("bottom").setTicks([
+            [
+                (float(v), f"{v:.3g}")
+                for v in np.linspace(-limit, limit, 5)
+            ]
+        ])
+
+        for label in self.potential_labels:
+            label.hide()
+            label.setText("")
 
         if fast:
             for contour in self.contours:
@@ -1180,18 +1167,68 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             )
 
             contour.setData(potential)
-            contour.setLevel(level)
+            contour.setLevel(float(level))
 
             contour.setVisible(
-                np.min(potential) < level < np.max(potential)
+                bool(np.min(potential) < level < np.max(potential))
             )
+
+        used_positions = []
+        pixel_x, pixel_y = self.view.viewPixelSize()
+
+        for label, level in zip(self.potential_labels, levels):
+            if not np.min(potential) < level < np.max(potential):
+                continue
+
+            paths = pg.isocurve(
+                potential.T,
+                float(level),
+                connected=True,
+                extendToEdge=True
+            )
+
+            if not paths:
+                continue
+
+            path = max(paths, key=len)
+
+            if len(path) < 8:
+                continue
+
+            for fraction in (0.5, 0.25, 0.75, 0.15, 0.85):
+                point = path[int(fraction * (len(path) - 1))]
+
+                px = xmin + point[0] * dx
+                py = ymin + point[1] * dy
+
+                if any(
+                    abs(px - ox) < 85 * pixel_x
+                    and abs(py - oy) < 28 * pixel_y
+                    for ox, oy in used_positions
+                ):
+                    continue
+
+                if any(
+                    abs(px - source[0]) < 65 * pixel_x
+                    and abs(py - source[1]) < 45 * pixel_y
+                    for source in self.positions
+                ):
+                    continue
+
+                label.setText(f"{level:+.3g} V")
+                label.setPos(px, py)
+                label.show()
+
+                used_positions.append((px, py))
+                break
 
         self.potential_cache_key = key
 
-        self.color_label.setText(
+        self.potential_scale_text = (
             f"Potential scale: {-limit:.3g} V"
             f"  |  0 V  |  +{limit:.3g} V"
         )
+        self.color_label.setText(self.potential_scale_text)
 
     def update_field(self, fast=False):
         start = time.perf_counter()
@@ -1206,23 +1243,23 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             "Equipotential", "Combined"
         ]
 
+        self.field_scale.setVisible(show_field)
+        self.voltage_scale.setVisible(show_potential)
+
         self.potential_image.setVisible(show_potential)
 
-        for curve in self.field_curves:
-            curve.setVisible(show_field and not fast)
+        if not show_potential:
+            for label in self.potential_labels:
+                label.hide()
 
-        self.field_arrows.setVisible(
-            show_field and not fast
-        )
-
+        ready = not fast and self.field_cache_key == self.cache_key()
+        self.field_image.setVisible(show_field and not fast)
         self.vector_preview.setVisible(
-            show_field and fast
+            show_field and fast and not ready
         )
-
-        if show_field:
-            if fast:
-                self.update_vector_preview()
-            else:
+        if show_field and not ready:
+            self.update_vector_preview()
+            if not fast:
                 self.update_streamlines()
 
         if show_potential:
@@ -1230,21 +1267,20 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
         if mode == "Electric Field":
             self.color_label.setText(
-                "Field magnitude: blue (weak) → red (strong)"
+                "|E|: 0.001 (blue) → 1000 (red) N/C · fixed log scale"
             )
 
         elif mode == "Combined":
             self.color_label.setText(
-                "Colored field lines | Red: +V | Blue: −V"
+                "|E|: 0.001–1000 N/C (log) | Red: +V | Blue: −V"
             )
 
         self.field_dirty = False
 
         self.last_field_update = time.perf_counter()
 
-        self.render_time = (
-            time.perf_counter() - start
-        ) * 1000
+        if fast or not show_field:
+            self.render_time = (time.perf_counter() - start) * 1000
 
         self.update_probe()
         self.update_performance_label()
@@ -1606,6 +1642,23 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         self.probe_point = None
         self.update_probe()
 
+    def apply_particle_parameters(self):
+        if self.particle is None:
+            self.set_status(
+                "Place the particle on the graph first."
+            )
+            return
+
+        self.create_particle()
+
+    def remove_particle(self):
+        self.pause_particle("Particle removed")
+        self.particle = None
+        self.placing_particle = False
+        self.update_particle_graphics()
+        self.update_particle_data()
+        self.start_button.setEnabled(False)
+
     def place_particle(self):
         self.pause_particle(
             "Click the plot to place particle"
@@ -1649,6 +1702,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
         self.placing_particle = False
 
+        self.start_button.setEnabled(True)
         self.start_button.setText("Start Simulation")
 
         if self.expand_domain(position):
@@ -1669,8 +1723,10 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
     def toggle_particle(self):
         if self.particle is None:
-            if not self.create_particle():
-                return
+            self.set_status(
+                "Place a test particle on the graph first."
+            )
+            return
 
         if self.particle.running:
             self.pause_particle()
@@ -1738,7 +1794,7 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
 
     def update_particle_data(self):
         if self.particle is None:
-            self.data_label.setText("No particle")
+            self.data_label.setText("No test particle placed.")
             return
 
         position = self.particle.get_position()
@@ -1778,7 +1834,60 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             f"Field update: {self.render_time:.2f} ms"
         )
 
+    def update_dashboard(self):
+        if self.particle is None:
+            self.dashboard.setText(
+                "NO PARTICLE | Select Place Particle on Graph"
+            )
+            return
+
+        particle = self.particle
+        position = particle.get_position()
+        velocity = particle.get_velocity()
+
+        if particle.running:
+            state = "RUNNING"
+            color = "#a3e635"
+        elif particle.time > 0:
+            state = "PAUSED"
+            color = "#facc15"
+        else:
+            state = "READY"
+            color = "#38bdf8"
+
+        energy_text = ""
+
+        try:
+            k, u, e = particle.get_energy(
+                self.charges, self.positions
+            )
+            energy_text = (
+                f" | K={k:.3e} J"
+                f" | U={u:.3e} J"
+                f" | E={e:.3e} J"
+            )
+        except ValueError:
+            pass
+
+        self.dashboard.setText(
+            f'<span style="color:{color};">'
+            f'<b>{state}</b></span>'
+            f' | t = {particle.time:.3f} s<br>'
+            f'x={position[0]:.3f} m'
+            f' | y={position[1]:.3f} m'
+            f' | vx={velocity[0]:.3f} m/s'
+            f' | vy={velocity[1]:.3f} m/s'
+            f'<br>{energy_text}'
+        )
+
     def update_simulation(self):
+        self.poll_render()
+
+        if time.perf_counter() - getattr(
+            self, "_dashboard_time", 0
+        ) >= 0.1:
+            self.update_dashboard()
+            self._dashboard_time = time.perf_counter()
         now = time.perf_counter()
 
         if self.dragging:
@@ -1852,10 +1961,6 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
             time.perf_counter() - start
         ) * 1000
 
-        if self.expand_domain(
-            self.particle.get_position()
-        ):
-            self.update_field()
 
         self.update_particle_graphics()
 
@@ -1919,13 +2024,14 @@ class ElectricFieldSimulator(QtWidgets.QMainWindow):
         self.update_particle_graphics()
         self.update_particle_data()
         self.update_performance_label()
+        self.start_button.setEnabled(False)
 
 
 def run_interactive_simulator():
     app = pg.mkQApp("Electric Field Simulator")
 
     window = ElectricFieldSimulator()
-    window.show()
+    window.showMaximized()
 
     app.exec()
 

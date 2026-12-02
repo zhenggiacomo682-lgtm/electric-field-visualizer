@@ -218,3 +218,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+.venv/
+*.pyc
+*.pyo
+*.nbc
+*.nbi
+*.bak
+*.py.before_*
+project.zip
+benchmark_results.txt
+.DS_Store
+Thumbs.db
