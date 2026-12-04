@@ -35,6 +35,8 @@ def calculate_field_grid_vectorized(charges, charge_positions, X, Y):
     Ey = np.zeros_like(Y, dtype=float)
 
     for q, position in zip(charges, charge_positions):
+        if q == 0:
+            continue
 
         dx = X - position[0]
         dy = Y - position[1]
@@ -53,6 +55,8 @@ def calculate_potential_grid(charges, charge_positions, X, Y):
     V = np.zeros_like(X, dtype=float)
 
     for q, position in zip(charges, charge_positions):
+        if q == 0:
+            continue
 
         dx = X - position[0]
         dy = Y - position[1]
