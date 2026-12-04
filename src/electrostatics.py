@@ -2,6 +2,8 @@ import numpy as np
 COULOMB_CONSTANT = 8.9875517923e9
 
 def electric_field(q, charge_position, observation_point):
+    if q == 0:
+        return np.zeros_like(observation_point, dtype=float)
     displacement = observation_point - charge_position
     distance = np.linalg.norm(displacement)
     if distance == 0:
