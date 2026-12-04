@@ -49,3 +49,9 @@ max_error = np.max(error[mask])
 
 print(f"Mean absolute error: {mean_error:.6f} N/C")
 print(f"Maximum absolute error: {max_error:.6f} N/C")
+
+assert np.any(mask), "No valid comparison points"
+assert np.isfinite(mean_error) and np.isfinite(max_error)
+assert mean_error < 0.01, "Mean field error exceeds 0.01 N/C"
+assert max_error < 0.8, "Maximum field error exceeds 0.8 N/C"
+print("Numerical methods test passed successfully.")
