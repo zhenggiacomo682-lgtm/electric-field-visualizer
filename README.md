@@ -196,9 +196,11 @@ Measured locally on Windows using Python 3.14.3.
 
 ### Vectorized Field Solver
 
+Mean timings from `report/data/field_solver_benchmark.csv`.
+
 | Grid resolution | Original solver | Vectorized solver | Speedup |
 |---|---:|---:|---:|
-| 1000 x 1000 | 10.853349 s | 0.121620 s | 89.24x |
+| 1000 x 1000 | 12.843188 s | 0.158210 s | 81.18x |
 
 ### Matplotlib Rendering Benchmark
 
